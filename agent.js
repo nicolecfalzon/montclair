@@ -222,7 +222,7 @@ ${JSON.stringify(listings, null, 1)}`;
     generationConfig: { responseMimeType: "application/json" },
   });
 
-  const raw = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+  const raw = (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
   const jsonMatch = raw.match(/\[[\s\S]*\]/);
   if (!jsonMatch) throw new Error("No JSON array found in response:\n" + raw);
 
@@ -266,37 +266,102 @@ function deduplicateEvents(events) {
   return unique;
 }
 
-// ─── Step 2: Compose the email as HTML for proper bold/bullet formatting ──
-async function composeEmail(events) {
-  console.log("✍️  Composing email digest...");
+// ─── Step 2: Compose the email ────────────────────────────────────────────
+// The event list is built here in code, so it can never be cut off.
+// Gemini only writes the short, fun parts: subject, quote, intro, top picks.
 
-  const prompt = `Write a warm, friendly weekend events email digest for people who live in ${LOCATION}.
+const DAYS = ["Friday", "Saturday", "Sunday"];
 
-Events this weekend:
-${JSON.stringify(events, null, 2)}
+function escapeHtml(s = "") {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
 
-FORMAT RULES — follow these exactly:
-- First line must be: Subject: [your subject line here]
-- After the subject line, write the entire email body as clean HTML
-- Start the body with: <p>Hey Falzons! 👋</p>
-- Then include one short, funny, uplifting original quote about weekends, fun, or joy to get the reader excited — written in <p><em>"quote text"</em></p> tags. Make it lighthearted and a little silly, NOT a real quote from a known person — write an original line and do not attribute it to anyone real. If you want to attribute it, invent a playful fictional source (e.g. "— Anonymous Weekend Enthusiast" or "— Every Dog, Probably")
-- Write a short 2-sentence upbeat intro in a <p> tag
-- Then group ALL events by day of the week using <h2>Friday</h2>, <h2>Saturday</h2>, <h2>Sunday</h2> (only include a day heading if there's at least one event that day)
-- Within each day, order events chronologically by time when possible
-- Pick the 3 most exciting events overall (your "editor's picks") and prefix those specific list items with a ⭐ before the event name, wherever they fall within their day's list — do not move or group them separately
-- For each event in a list item include: event name in <strong> tags, then time, venue, one sentence description, and URL as a clickable link if available
-- Note Free 🆓 or Kid-friendly 👨‍👩‍👧 where relevant
-- Each event should appear ONCE only — do not repeat any event
-- End with: <p>See you out there! 🎉</p>
-- Do NOT use markdown. Only output the Subject line and then clean HTML.`;
+// Minutes after midnight for sorting; "All day" / unknown go first.
+function timeSortKey(time = "") {
+  const m = String(time).match(/(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i);
+  if (!m) return -1;
+  let h = Number(m[1]) % 12;
+  if (m[3].toLowerCase() === "pm") h += 12;
+  return h * 60 + Number(m[2] || 0);
+}
+
+async function writeEmailExtras(events) {
+  const list = events.map((e, i) => `${i}. ${e.name} (${e.date}, ${e.category})`).join("\n");
+
+  const prompt = `You're writing the fun parts of a warm, friendly weekend events email for people who live in ${LOCATION}.
+
+This weekend's events (numbered):
+${list}
+
+Return ONLY a JSON object with these keys:
+- "subject": a catchy email subject line (may include an emoji)
+- "quote": one short, funny, uplifting ORIGINAL quote about weekends, fun, or joy — lighthearted and a little silly, not a real quote from a known person
+- "quoteSource": a playful fictional source, e.g. "Anonymous Weekend Enthusiast" or "Every Dog, Probably"
+- "intro": a short 2-sentence upbeat intro
+- "picks": an array of the numbers of the 3 most exciting events (your editor's picks)`;
 
   const data = await callGemini({
     contents: [{ parts: [{ text: prompt }] }],
+    generationConfig: { responseMimeType: "application/json" },
   });
+  const raw = (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
+  const jsonMatch = raw.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) throw new Error("No JSON object found in response:\n" + raw);
+  return JSON.parse(jsonMatch[0]);
+}
 
-  const email = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
-  console.log("✅ Email composed");
-  return email;
+function renderEvent(e, isPick) {
+  const name = `${isPick ? "⭐ " : ""}<strong>${escapeHtml(e.name)}</strong>`;
+  const details = [e.time, e.venue].filter(Boolean).map(escapeHtml).join(" · ");
+  const badges = [e.isFree ? "Free 🆓" : "", e.isKidFriendly ? "Kid-friendly 👨‍👩‍👧" : ""].filter(Boolean).join(" ");
+  const link = e.url ? ` <a href="${escapeHtml(e.url)}">More info</a>` : "";
+  return `<li>${name}${details ? ` — ${details}` : ""}<br>${escapeHtml(e.description || "")}${badges ? ` ${badges}` : ""}${link}</li>`;
+}
+
+async function composeEmail(events) {
+  console.log("✍️  Composing email digest...");
+
+  let extras = {};
+  try {
+    extras = await writeEmailExtras(events);
+  } catch (err) {
+    // The events still go out even if Gemini can't write the extras
+    console.log("⚠️  Couldn't write intro/quote, using defaults:", err.message);
+  }
+  const picks = new Set((extras.picks || []).map(Number).slice(0, 3));
+
+  const sections = DAYS.map((day) => {
+    const dayEvents = events
+      .map((e, i) => ({ e, i }))
+      .filter(({ e }) => String(e.date || "").toLowerCase().startsWith(day.toLowerCase()))
+      .sort((a, b) => timeSortKey(a.e.time) - timeSortKey(b.e.time));
+    if (dayEvents.length === 0) return "";
+    return `<h2>${day}</h2>\n<ul>\n${dayEvents.map(({ e, i }) => renderEvent(e, picks.has(i))).join("\n")}\n</ul>`;
+  }).filter(Boolean);
+
+  // Anything without a recognizable day still gets listed rather than dropped
+  const isDayEvent = (e) => DAYS.some((d) => String(e.date || "").toLowerCase().startsWith(d.toLowerCase()));
+  const other = events.map((e, i) => ({ e, i })).filter(({ e }) => !isDayEvent(e));
+  if (other.length) {
+    sections.push(`<h2>More this weekend</h2>\n<ul>\n${other.map(({ e, i }) => renderEvent(e, picks.has(i))).join("\n")}\n</ul>`);
+  }
+
+  const subject = extras.subject || "🗓️ Your Montclair Weekend Events Digest";
+  const quote = extras.quote
+    ? `<p><em>"${escapeHtml(extras.quote)}"</em>${extras.quoteSource ? ` — ${escapeHtml(extras.quoteSource)}` : ""}</p>`
+    : "";
+  const intro = extras.intro ? `<p>${escapeHtml(extras.intro)}</p>` : "<p>Here's what's happening around town this weekend!</p>";
+
+  const html = [
+    "<p>Hey Falzons! 👋</p>",
+    quote,
+    intro,
+    ...sections,
+    "<p>See you out there! 🎉</p>",
+  ].filter(Boolean).join("\n");
+
+  console.log(`✅ Email composed (${events.length} events across ${sections.length} days)`);
+  return `Subject: ${subject}\n${html}`;
 }
 
 // ─── Step 3: Send via Gmail (Nodemailer) ──────────────────────────────────
