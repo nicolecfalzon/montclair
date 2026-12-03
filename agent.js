@@ -12,9 +12,8 @@ const CATEGORIES = [
   "Outdoor & Nature",
 ];
 
-// gemini-2.5-flash was dropped from the free tier; flash-lite is still free
-// and still gets free Google Search grounding.
-const GEMINI_MODEL = "gemini-2.5-flash-lite";
+// Free-tier model (Gemini 2.5 models are no longer available to this key)
+const GEMINI_MODEL = "gemini-3.5-flash-lite";
 
 // ─── Gemini helper: retries when the API is busy (429 / 5xx) ──────────────
 async function callGemini(body, attempts = 4) {
@@ -39,41 +38,188 @@ async function callGemini(body, attempts = 4) {
   }
 }
 
-// ─── Step 1: Search for events using Gemini + Google Search grounding ─────
+// ─── Step 1: Download event listings straight from local sites ────────────
+// (Gemini's Google Search tool is no longer free, so we fetch the listings
+// ourselves and only use Gemini — free tier — to tidy and categorize them.)
+
+const BROWSER_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36";
+
+// The upcoming Friday–Sunday as YYYY-MM-DD strings, in New Jersey time.
+// If it's already Saturday or Sunday, use the current weekend.
+function getWeekendRange() {
+  const nyToday = new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" });
+  const today = new Date(nyToday + "T12:00:00Z");
+  const day = today.getUTCDay(); // 0 = Sun … 6 = Sat
+  const offsetToFriday = day === 6 ? -1 : day === 0 ? -2 : (5 - day);
+  const friday = new Date(today);
+  friday.setUTCDate(today.getUTCDate() + offsetToFriday);
+  const sunday = new Date(friday);
+  sunday.setUTCDate(friday.getUTCDate() + 2);
+  const fmt = (d) => d.toISOString().slice(0, 10);
+  return { start: fmt(friday), end: fmt(sunday) };
+}
+
+function decodeEntities(str = "") {
+  return str
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&nbsp;/g, " ")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+}
+
+function stripHtml(html = "", maxLen = 300) {
+  const text = decodeEntities(html.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+  return text.length > maxLen ? text.slice(0, maxLen) + "…" : text;
+}
+
+async function fetchText(url) {
+  const res = await fetch(url, { headers: { "User-Agent": BROWSER_UA } });
+  if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+  return res.text();
+}
+
+// Montclair Local (also covers Baristanet) — WordPress events feed
+async function fetchMontclairLocal({ start, end }) {
+  const url = `https://montclairlocal.news/wp-json/tribe/events/v1/events?per_page=100&start_date=${start}&end_date=${end}%2023:59:59`;
+  const data = JSON.parse(await fetchText(url));
+  return (data.events || []).map((e) => ({
+    source: "Montclair Local",
+    name: decodeEntities(e.title),
+    start: e.start_date,
+    end: e.end_date,
+    allDay: e.all_day === true || e.all_day === "true",
+    venue: [e.venue?.venue, e.venue?.address, e.venue?.city].filter(Boolean).map(decodeEntities).join(", "),
+    cost: e.cost || null,
+    categories: (e.categories || []).map((c) => decodeEntities(c.name)),
+    description: stripHtml(e.description || e.excerpt),
+    url: e.url,
+  }));
+}
+
+// Montclair Public Library — LibCal RSS feed
+async function fetchLibrary({ start, end }) {
+  const xml = await fetchText("https://bccls.libcal.com/rss.php?iid=4518&m=month&cid=10306");
+  const items = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
+  const tag = (item, name) => {
+    const m = item.match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`));
+    return m ? decodeEntities(m[1].replace(/^<!\[CDATA\[|\]\]>$/g, "")) : "";
+  };
+  const field = (desc, label) => {
+    const m = desc.match(new RegExp(`<strong>${label}:</strong>\\s*([^<]+)`));
+    return m ? m[1].trim() : "";
+  };
+
+  const events = [];
+  for (const item of items) {
+    const desc = tag(item, "description");
+    const dateText = field(desc, "Date"); // e.g. "Saturday, December 5, 2026"
+    const parsed = new Date(dateText.replace(/^\w+,\s*/, "") + " 12:00 UTC");
+    if (isNaN(parsed)) continue;
+    const isoDate = parsed.toISOString().slice(0, 10);
+    if (isoDate < start || isoDate > end) continue;
+    events.push({
+      source: "Montclair Public Library",
+      name: tag(item, "title"),
+      start: `${isoDate} ${field(desc, "Time")}`.trim(),
+      venue: field(desc, "Location") || "Montclair Public Library",
+      cost: "Free",
+      description: stripHtml(desc.replace(/<strong>(Date|Time|Location|Presenter|Campus|Categories):<\/strong>[^<]*/g, "")),
+      url: tag(item, "link"),
+    });
+  }
+  return events;
+}
+
+// Eventbrite — structured data on the search pages, New Jersey events only
+async function fetchEventbrite({ start, end }) {
+  const pages = [
+    "https://www.eventbrite.com/d/nj--montclair/events--this-weekend/",
+    "https://www.eventbrite.com/d/nj--essex-county/events--this-weekend/",
+  ];
+  const byUrl = new Map();
+  for (const page of pages) {
+    const html = await fetchText(page);
+    const blocks = html.match(/<script[^>]*application\/ld\+json[^>]*>[\s\S]*?<\/script>/g) || [];
+    for (const block of blocks) {
+      let json;
+      try { json = JSON.parse(block.replace(/^<script[^>]*>|<\/script>$/g, "")); } catch { continue; }
+      if (json?.["@type"] !== "ItemList") continue;
+      for (const { item: e } of json.itemListElement || []) {
+        const addr = e?.location?.address || {};
+        const date = (e?.startDate || "").slice(0, 10);
+        if (addr.addressRegion !== "NJ" || date < start || date > end) continue;
+        byUrl.set(e.url, {
+          source: "Eventbrite",
+          name: decodeEntities(e.name),
+          start: e.startDate,
+          venue: [e.location?.name, addr.streetAddress, addr.addressLocality].filter(Boolean).join(", "),
+          description: stripHtml(e.description),
+          url: e.url,
+        });
+      }
+    }
+  }
+  return [...byUrl.values()];
+}
+
 async function scrapeEvents() {
-  console.log("🔍 Searching for events in", LOCATION, "...");
+  const range = getWeekendRange();
+  console.log(`🔍 Downloading events for ${range.start} to ${range.end} around ${LOCATION} ...`);
 
-  const today = new Date().toLocaleDateString("en-US", {
-    weekday: "long", year: "numeric", month: "long", day: "numeric",
-  });
+  const sources = [
+    ["Montclair Local", fetchMontclairLocal],
+    ["Montclair Public Library", fetchLibrary],
+    ["Eventbrite", fetchEventbrite],
+  ];
 
-  const prompt = `Today is ${today}. You are a local events scout for ${LOCATION}.
+  let listings = [];
+  for (const [name, fn] of sources) {
+    try {
+      const found = await fn(range);
+      console.log(`   • ${name}: ${found.length} events`);
+      listings = listings.concat(found);
+    } catch (err) {
+      // One site being down shouldn't stop the whole newsletter
+      console.log(`   ⚠️  ${name} failed: ${err.message}`);
+    }
+  }
 
-Search for upcoming events happening ${TIMEFRAME} in and within ${RADIUS_MILES} miles of ${LOCATION}.
+  if (listings.length === 0) return [];
+  return organizeEvents(listings.slice(0, 120));
+}
 
-Look at sources like Patch.com Montclair, Eventbrite Essex County NJ, Baristanet, NJ.com, Montclair Local, Essex County parks calendar, and local community sites.
+// ─── Step 1a: Have Gemini tidy and categorize the downloaded listings ─────
+async function organizeEvents(listings) {
+  console.log(`🧠 Organizing ${listings.length} listings with Gemini...`);
 
-Focus on these categories: ${CATEGORIES.join(", ")}.
+  const prompt = `You are a local events editor for ${LOCATION}. Below are raw event listings downloaded from local websites for ${TIMEFRAME}.
 
-For each event extract:
+Turn them into a clean list. Rules:
+- Use ONLY events from the listings below. Do not invent events or details.
+- Keep only events in or within ${RADIUS_MILES} miles of ${LOCATION}. Drop events that are farther away (e.g. South Jersey, the Jersey Shore, or out of state).
+- Merge duplicates so each real-world event appears once.
+- Keep at most ${MAX_EVENTS} events, preferring a good mix across categories.
+
+For each event return:
 - name
-- date (e.g. "Friday, May 9" or "Saturday, May 10")
+- date (e.g. "Friday, December 5")
 - time (e.g. "2:00 PM" or "All day")
 - venue (name and/or address)
 - category (pick the closest from: ${CATEGORIES.join(", ")})
-- description (1-2 sentences)
-- url (source link if available, otherwise null)
+- description (1-2 sentences, based on the listing)
+- url (the listing's url)
 - isFree (true/false if known, otherwise null)
 - isKidFriendly (true/false if relevant, otherwise null)
 
-IMPORTANT: Do not include duplicate events. Each real-world event should appear only once.
-Return ONLY a valid JSON array — no markdown, no explanation, no backticks.
-Find up to ${MAX_EVENTS} unique events. Example:
-[{"name":"...","date":"...","time":"...","venue":"...","category":"...","description":"...","url":"...","isFree":true,"isKidFriendly":true}]`;
+Return ONLY a JSON array.
+
+Listings:
+${JSON.stringify(listings, null, 1)}`;
 
   const data = await callGemini({
     contents: [{ parts: [{ text: prompt }] }],
-    tools: [{ googleSearch: {} }],
+    generationConfig: { responseMimeType: "application/json" },
   });
 
   const raw = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
