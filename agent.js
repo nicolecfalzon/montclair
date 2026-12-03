@@ -12,6 +12,33 @@ const CATEGORIES = [
   "Outdoor & Nature",
 ];
 
+// gemini-2.5-flash was dropped from the free tier; flash-lite is still free
+// and still gets free Google Search grounding.
+const GEMINI_MODEL = "gemini-2.5-flash-lite";
+
+// ─── Gemini helper: retries when the API is busy (429 / 5xx) ──────────────
+async function callGemini(body, attempts = 4) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${process.env.GEMINI_API_KEY}`;
+
+  for (let attempt = 1; ; attempt++) {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await response.json();
+    if (response.ok) return data;
+
+    const retryable = response.status === 429 || response.status >= 500;
+    if (!retryable || attempt >= attempts) {
+      throw new Error("Gemini API error: " + JSON.stringify(data));
+    }
+    const waitSec = 15 * attempt;
+    console.log(`⏳ Gemini returned ${response.status}, retrying in ${waitSec}s (attempt ${attempt}/${attempts})...`);
+    await new Promise((r) => setTimeout(r, waitSec * 1000));
+  }
+}
+
 // ─── Step 1: Search for events using Gemini + Google Search grounding ─────
 async function scrapeEvents() {
   console.log("🔍 Searching for events in", LOCATION, "...");
@@ -44,20 +71,10 @@ Return ONLY a valid JSON array — no markdown, no explanation, no backticks.
 Find up to ${MAX_EVENTS} unique events. Example:
 [{"name":"...","date":"...","time":"...","venue":"...","category":"...","description":"...","url":"...","isFree":true,"isKidFriendly":true}]`;
 
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        tools: [{ googleSearch: {} }],
-      }),
-    }
-  );
-
-  const data = await response.json();
-  if (!response.ok) throw new Error("Gemini API error: " + JSON.stringify(data));
+  const data = await callGemini({
+    contents: [{ parts: [{ text: prompt }] }],
+    tools: [{ googleSearch: {} }],
+  });
 
   const raw = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
   const jsonMatch = raw.match(/\[[\s\S]*\]/);
@@ -127,19 +144,9 @@ FORMAT RULES — follow these exactly:
 - End with: <p>See you out there! 🎉</p>
 - Do NOT use markdown. Only output the Subject line and then clean HTML.`;
 
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-      }),
-    }
-  );
-
-  const data = await response.json();
-  if (!response.ok) throw new Error("Gemini API error: " + JSON.stringify(data));
+  const data = await callGemini({
+    contents: [{ parts: [{ text: prompt }] }],
+  });
 
   const email = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
   console.log("✅ Email composed");
